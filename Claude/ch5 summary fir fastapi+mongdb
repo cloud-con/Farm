@@ -1,0 +1,154 @@
+## The crux
+
+**What they're building:** a backend REST API for a used-car company's internal tool, where employees manage car listings.
+
+**What it does:** add a car, list cars (filter by price and brand, 25 per page), view one, update its price and delete it. There are no users or login yet, and the React UI comes in the next chapter.
+
+**Flow:** `Request → FastAPI route → Pydantic validation → MongoDB → JSON response`
+
+**Stack:** FastAPI (API), MongoDB Atlas (database), Pydantic (validation), Uvicorn (server).
+
+## Build it
+
+The book's code is dated, so this is an updated version. It uses PyMongo's async client instead of Motor (now deprecated) and current Pydantic and FastAPI syntax.
+
+**1. Set up** (Windows; first create a MongoDB Atlas cluster)
+
+```bash
+mkdir backend
+cd backend
+python -m venv venv
+venv\Scripts\activate
+pip install fastapi uvicorn pymongo python-decouple
+mkdir routers
+type nul > routers\__init__.py
+```
+
+**2. Files**
+
+```
+backend/
+├── .env
+├── main.py
+├── models.py
+└── routers/
+    ├── __init__.py
+    └── cars.py
+```
+
+**`.env`** (never commit this)
+```
+DB_URL=mongodb+srv://username:password@your-cluster.mongodb.net/
+DB_NAME=carsApp
+```
+
+**`models.py`**: what a car looks like
+```python
+from typing import Optional
+from bson import ObjectId
+from pydantic import BaseModel, Field
+
+class CarBase(BaseModel):
+    brand: str = Field(min_length=3)
+    make: str = Field(min_length=3)   # model name
+    year: int
+    price: int
+    km: int
+    cm3: int                          # engine size
+
+class CarDB(CarBase):
+    id: str = Field(default_factory=lambda: str(ObjectId()), alias="_id")
+
+class CarUpdate(BaseModel):
+    price: Optional[int] = None
+```
+
+**`main.py`**: starts the app and connects the database
+```python
+from contextlib import asynccontextmanager
+from decouple import config
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from pymongo import AsyncMongoClient
+from routers.cars import router as cars_router
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    client = AsyncMongoClient(config("DB_URL"))
+    app.state.cars = client[config("DB_NAME")]["cars1"]
+    yield
+    await client.close()
+
+app = FastAPI(lifespan=lifespan)
+
+# lets a React app on this address call the API
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(cars_router, prefix="/cars", tags=["cars"])
+```
+
+**`routers/cars.py`**: the actual features
+```python
+from typing import Optional
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from models import CarBase, CarDB, CarUpdate
+
+router = APIRouter()
+
+async def get_or_404(request: Request, id: str):
+    car = await request.app.state.cars.find_one({"_id": id})
+    if car is None:
+        raise HTTPException(404, f"Car {id} not found")
+    return car
+
+@router.post("/", status_code=201, response_model=CarDB)
+async def create_car(car: CarBase, request: Request):
+    doc = CarDB(**car.model_dump()).model_dump(by_alias=True)
+    await request.app.state.cars.insert_one(doc)
+    return doc
+
+@router.get("/", response_model=list[CarDB])
+async def list_cars(request: Request, min_price: int = 0, max_price: int = 100000,
+                    brand: Optional[str] = None, page: int = Query(1, ge=1)):
+    query = {"price": {"$gte": min_price, "$lte": max_price}}
+    if brand:
+        query["brand"] = brand
+    cursor = request.app.state.cars.find(query).sort("_id", -1).skip((page - 1) * 25).limit(25)
+    return await cursor.to_list()
+
+@router.get("/{id}", response_model=CarDB)
+async def get_car(id: str, request: Request):
+    return await get_or_404(request, id)
+
+@router.patch("/{id}", response_model=CarDB)
+async def update_car(id: str, car: CarUpdate, request: Request):
+    changes = car.model_dump(exclude_unset=True, exclude_none=True)
+    if changes:
+        await request.app.state.cars.update_one({"_id": id}, {"$set": changes})
+    return await get_or_404(request, id)
+
+@router.delete("/{id}", status_code=204)
+async def delete_car(id: str, request: Request):
+    result = await request.app.state.cars.delete_one({"_id": id})
+    if result.deleted_count == 0:
+        raise HTTPException(404, f"Car {id} not found")
+    return Response(status_code=204)
+```
+
+**3. Run**
+```bash
+uvicorn main:app --reload
+```
+Open `http://localhost:8000/docs` to try every endpoint in the browser.
+
+## Watch out if you copy from the book
+- The update route has a typo (`mongodbm`) and broken indentation.
+- Some imports are missing, such as `HTTPException`, `Optional` and `List`.
+- Its free Heroku deployment no longer works as a free option, since Heroku ended its free tier in 2022.
+
+The text you shared stops after the CRUD routes, so the middleware and deployment sections weren't included. I added the CORS middleware myself. I haven't run this code against a database, so if you hit an error, paste it here.
